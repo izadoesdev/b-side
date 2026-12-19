@@ -69,6 +69,13 @@ impl Player {
                     .size(px(26.))
                     .rounded_full()
                     .child(icon(speaker, 18., TEXT, false))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|p, _, w, cx| {
+                            cx.stop_propagation();
+                            p.open_audio(w, cx);
+                        }),
+                    )
                     .on_click(cx.listener(|p, _, _, cx| p.toggle_mute(cx))),
             )
             .child(div().min_w(px(32.)).w(px(width)).child(self.level.clone()))
@@ -112,7 +119,7 @@ impl Player {
         let previous = key("previous", "Previous track   ⌘←")
             .child(icon("M3 5Q3 4 4 4H5Q6 4 6 5V19Q6 20 5 20H4Q3 20 3 19ZM19 4Q21 3 21 5V19Q21 21 19 20L7 13Q5 12 7 11Z", 18., TEXT, true))
             .on_click(cx.listener(|p, _, _, cx| p.send(json!({"command":"skip_prev"}),cx)));
-        let play = button("toggle")
+        let play = button_base("toggle")
             .tooltip(hint(if playing {
                 "Pause   Space"
             } else {

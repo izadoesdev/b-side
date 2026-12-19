@@ -28,6 +28,8 @@ Existing paired installations can keep their saved setup. The app is ad hoc sign
 
 Click an album to see its tracks. Click its play button to stay in the library, or double-click the cover to play. Right-click a track for more actions. Press Command-F to search and Command-comma for settings, including cover styles and cache controls.
 
+Right-click the speaker or open **Settings → Audio** to check the Mac output, sample rate and channels. Change the output in Sound settings, then return to B-Side to refresh the reading. The output rate alone cannot confirm a lossless stream.
+
 B-Side stores session data and library metadata locally in Application Support and temporary media in Library/Caches. Clearing artwork does not sign you out. Keep your session files private. Lyrics lookups can send track metadata to [LRCLIB](https://lrclib.net/).
 
 ## Build from source

@@ -387,7 +387,7 @@ impl Player {
         let adding = self.saves.adding(uri, None);
         let like = uri.to_owned();
         let action = |name: &'static str, visible: bool| {
-            button(name)
+            crate::button_base(name)
                 .size(px(if index.is_some() { 26. } else { 28. }))
                 .rounded_full()
                 .hover(|d| d.bg(rgba(0xffffff1a)))

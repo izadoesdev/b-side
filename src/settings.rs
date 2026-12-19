@@ -71,6 +71,7 @@ enum Page {
     #[default]
     Closed,
     Storage,
+    Audio,
     Player,
     Confirm(Option<Kind>),
 }
@@ -78,7 +79,9 @@ enum Page {
 #[derive(Default)]
 pub struct SettingsState {
     page: Page,
-    scroll: [ScrollHandle; 3],
+    scroll: [ScrollHandle; 4],
+    output: Option<crate::audio::Output>,
+    reading_audio: bool,
     usage: Option<Usage>,
     busy: bool,
     last_prune: Option<Instant>,
@@ -94,6 +97,7 @@ impl SettingsState {
             Page::Closed | Page::Player => 0,
             Page::Storage => 1,
             Page::Confirm(_) => 2,
+            Page::Audio => 3,
         }]
     }
 
@@ -134,11 +138,19 @@ impl Player {
             self.close_settings(cx);
             return;
         }
+        self.open_settings(Page::Player, w, cx);
+    }
+
+    pub fn open_audio(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(Page::Audio, w, cx);
+    }
+
+    fn open_settings(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
         self.reveal_library(w);
         self.saves.picker = None;
         self.selected = false;
         self.editing = false;
-        self.switch_page(Page::Player, cx);
+        self.switch_page(page, cx);
     }
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -161,6 +173,9 @@ impl Player {
         }
         self.settings.page = page;
         self.settings.animate_toggle = None;
+        if page == Page::Audio {
+            self.refresh_audio(cx);
+        }
         if page == Page::Storage {
             self.scan_storage(Action::Measure, cx);
         }
@@ -339,7 +354,7 @@ fn controls(
         .child(control)
 }
 
-fn click_target(cx: &Context<Player>, id: impl Into<ElementId>) -> Stateful<Div> {
+fn focus_target(cx: &Context<Player>, id: impl Into<ElementId>) -> Stateful<Div> {
     let position = std::rc::Rc::new(std::cell::Cell::new(None));
     let capture = position.clone();
     row()
@@ -382,20 +397,32 @@ fn click_target(cx: &Context<Player>, id: impl Into<ElementId>) -> Stateful<Div>
         .border_1()
         .border_color(transparent_black())
         .focus(|s| s.border_color(rgb(TEXT)))
+}
+
+fn click_target(cx: &Context<Player>, id: impl Into<ElementId>) -> Stateful<Div> {
+    focus_target(cx, id)
         .hover(|s| s.bg(rgba(0xffffff12)))
         .active(|s| s.bg(rgba(0xffffff20)))
 }
 
-fn action(cx: &Context<Player>, id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
-    click_target(cx, id)
+fn action_base(
+    cx: &Context<Player>,
+    id: &'static str,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    focus_target(cx, id)
         .h(px(32.))
         .px(px(12.))
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
+        .child(label.into())
+}
+
+fn action(cx: &Context<Player>, id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
+    action_base(cx, id, label)
         .bg(rgb(BORDER))
         .hover(|s| s.bg(rgb(0x454545)))
         .active(|s| s.bg(rgb(0x292929)))
-        .child(label.into())
 }
 
 fn segments<T: Copy + PartialEq + 'static>(
@@ -413,7 +440,9 @@ fn segments<T: Copy + PartialEq + 'static>(
         .text_size(px(12.))
         .gap(px(1.))
         .children(options.iter().enumerate().map(|(i, &(value, label))| {
-            click_target(cx, (id, i))
+            focus_target(cx, (id, i))
+                .active(|s| s.bg(rgba(0xffffff20)))
+                .when(value != selected, |d| d.hover(|s| s.bg(rgba(0xffffff12))))
                 .h(px(27.))
                 .px(px(9.))
                 .text_color(rgb(SECONDARY))
@@ -516,6 +545,85 @@ pub(crate) fn sheet(
 }
 
 impl Player {
+    pub fn refresh_audio(&mut self, cx: &mut Context<Self>) {
+        if self.settings.page != Page::Audio || self.settings.reading_audio {
+            return;
+        }
+        self.settings.reading_audio = true;
+        let job = cx
+            .background_executor()
+            .spawn(async { crate::audio::current() });
+        cx.spawn(async move |this, cx| {
+            let output = job.await;
+            let _ = this.update(cx, |p, cx| {
+                p.settings.reading_audio = false;
+                p.settings.output = output;
+                if p.settings.page == Page::Audio {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn audio_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let output = self.settings.output.as_ref();
+        let reading = self.settings.reading_audio;
+        let name = output.map(|o| o.name.clone()).unwrap_or_else(|| {
+            if reading {
+                "Checking output…".into()
+            } else {
+                "Output unavailable".into()
+            }
+        });
+        let refresh = click_target(cx, "refresh-output")
+            .size(px(30.))
+            .tooltip(hint("Refresh output"))
+            .child(icon(crate::REFRESH, 16., SECONDARY, false))
+            .on_click(cx.listener(|p, _, _, cx| p.refresh_audio(cx)));
+        let sound = action(cx, "sound-settings", "Change Mac output")
+            .mt(px(14.))
+            .on_click(|_, _, cx| {
+                cx.open_url("x-apple.systempreferences:com.apple.Sound-Settings.extension")
+            });
+        let card = div()
+            .mt(px(8.))
+            .mb(px(if narrow { 4. } else { 16. }))
+            .p(px(16.))
+            .rounded(px(12.))
+            .bg(rgb(BG))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .line_height(px(24.))
+                    .whitespace_normal()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name),
+            )
+            .when_some(output, |d, o| {
+                d.child(note(o.format.clone()).mt(px(4.)).text_color(rgb(ACCENT)))
+                    .child(note(o.advice).mt(px(12.)))
+            })
+            .child(sound);
+        let midi = action(cx, "midi", "Audio MIDI Setup").on_click(|_, _, cx| {
+            cx.open_url("file:///System/Applications/Utilities/Audio%20MIDI%20Setup.app")
+        });
+        let help = action(cx, "quality-help", "Quality guide").on_click(|_, _, cx| {
+            cx.open_url("https://support.spotify.com/us/article/audio-quality/")
+        });
+        div()
+            .child(row().justify_between()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Mac output"))
+                .when(reading && output.is_some(), |d| d.child(note("Updating…")))
+                .child(refresh))
+            .child(card)
+            .child(controls("Output format", "Check sample rates and channels.", midi, narrow))
+            .child(line())
+            .child(controls("Spotify quality", "In Spotify Connect, open B-Side’s device settings and choose Lossless if available.", help, narrow))
+            .child(note("Soloist doesn’t report stream quality.").mt(px(6.)))
+    }
+
     fn storage_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let state = &self.settings;
         let u = state.usage.unwrap_or_default();
@@ -868,6 +976,7 @@ impl Player {
         let narrow = width < 484.;
         let pad = if narrow { 16. } else { 24. };
         let body = match page {
+            Page::Audio => self.audio_page(narrow, cx),
             Page::Storage => self.storage_page(narrow, cx),
             Page::Player => self.player_page(narrow, cx),
             Page::Confirm(target) => self.confirm_page(target),
@@ -883,12 +992,22 @@ impl Player {
                     .flex_1()
                     .text_size(px(if narrow { 19. } else { 22. }))
                     .font_weight(FontWeight::BOLD)
-                    .child(if confirming { "Storage" } else { "Settings" }),
+                    .child(if confirming {
+                        "Storage"
+                    } else if width < 380. {
+                        ""
+                    } else {
+                        "Settings"
+                    }),
             )
             .when(!confirming, |d| {
                 d.child(segments(
                     "panel",
-                    &[(Page::Player, "Player"), (Page::Storage, "Storage")],
+                    &[
+                        (Page::Player, "Player"),
+                        (Page::Audio, "Audio"),
+                        (Page::Storage, "Storage"),
+                    ],
                     page,
                     Self::switch_page,
                     cx,
@@ -916,6 +1035,7 @@ impl Player {
                 div()
                     .id(match page {
                         Page::Player => "player-page",
+                        Page::Audio => "audio-page",
                         Page::Storage => "storage-page",
                         _ => "confirm-page",
                     })
@@ -951,7 +1071,7 @@ impl Player {
                             .on_click(cx.listener(|p, _, _, cx| p.close_settings(cx))),
                     )
                     .child(
-                        action(cx, "confirm-clear", "Clear cache")
+                        action_base(cx, "confirm-clear", "Clear cache")
                             .bg(rgb(ACCENT))
                             .text_color(rgb(BG))
                             .hover(|d| d.bg(rgb(crate::ACCENT_HOVER)))

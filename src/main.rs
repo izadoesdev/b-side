@@ -1,4 +1,5 @@
 mod artwork;
+mod audio;
 mod context_menu;
 mod deck;
 mod library;
@@ -491,6 +492,7 @@ impl Player {
         .detach();
         cx.observe_window_activation(window, |p, w, cx| {
             if w.is_window_active() {
+                p.refresh_audio(cx);
                 p.refresh_if_stale(cx);
             } else {
                 p.clicked_record = None;
@@ -1695,7 +1697,7 @@ fn clock(ms: u32) -> String {
     format!("{}:{:02}", ms / 60000, ms / 1000 % 60)
 }
 
-fn button(id: &'static str) -> Stateful<Div> {
+fn button_base(id: &'static str) -> Stateful<Div> {
     row()
         .id(id)
         .flex_none()
@@ -1703,6 +1705,10 @@ fn button(id: &'static str) -> Stateful<Div> {
         .justify_center()
         .rounded(px(5.))
         .cursor_pointer()
+}
+
+fn button(id: &'static str) -> Stateful<Div> {
+    button_base(id)
         .hover(|s| s.bg(rgba(0xffffff13)))
         .active(|s| s.bg(rgba(0xffffff23)))
 }
@@ -2266,7 +2272,7 @@ impl Player {
             } else {
                 (width * 0.039).clamp(25., 34.)
             };
-            let play = button("play-record")
+            let play = button_base("play-record")
                 .h(px(if compact { 36. } else { 38. }))
                 .w(px(if compact { 36. } else { 102. }))
                 .rounded_full()
@@ -2454,7 +2460,7 @@ impl Player {
             let active = self.active(&lib.liked);
             let uri = lib.liked.clone();
             bar = bar.child(
-                button("play-liked")
+                button_base("play-liked")
                     .w(px(if active { 88. } else { 76. }))
                     .gap(px(6.))
                     .rounded_full()
