@@ -1,0 +1,52 @@
+[package]
+name = "b-side"
+version = "0.2.1"
+license = "MIT"
+repository = "https://github.com/izadoesdev/b-side"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+smol = "2"
+image = { version = "0.25", default-features = false }
+memchr = "2.8"
+indexmap = "2.15"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+librespot-core = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde" }
+librespot-oauth = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde" }
+tokio = { version = "1", features = ["rt-multi-thread","macros","time"] }
+librespot-protocol = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde" }
+http = "1"
+protobuf = "3.7"
+prost = "0.14"
+tokio-tungstenite = "0.28"
+futures-util = "0.3"
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
+opt-level = "z"
+
+# Keep vectorization in the image pipeline and UI.
+[profile.release.package.b-side]
+opt-level = "s"
+
+[profile.release.package.image]
+opt-level = "s"
+
+[profile.release.package.zune-jpeg]
+opt-level = "s"
+
+# Parsing the offline library dominates startup.
+[profile.release.package.serde_json]
+opt-level = 3
