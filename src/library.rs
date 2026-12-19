@@ -22,7 +22,9 @@ use std::{
 };
 
 mod actions;
+mod catalog;
 pub use actions::{Edit, edit};
+pub use catalog::{Catalog, Hits, Profile, Query, Release};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -613,6 +615,7 @@ pub async fn sign_in(dir: &Path) -> Result<()> {
         vec![
             "streaming",
             "user-library-read",
+            "user-top-read",
             "user-library-modify",
             "playlist-read-private",
             "playlist-read-collaborative",
@@ -799,11 +802,8 @@ pub async fn warm_albums(dir: &Path, library: &Arc<Library>) -> Result<usize> {
     result
 }
 
-pub async fn load(dir: &Path, old: Option<&Library>) -> Result<Library> {
-    let session = connect(dir).await?;
-    let result = sync(&session, old).await;
-    session.shutdown();
-    result
+pub async fn load(catalog: &Catalog, dir: &Path, old: Option<&Library>) -> Result<Library> {
+    sync(&catalog.session(dir).await?, old).await
 }
 
 async fn sync(session: &Session, old: Option<&Library>) -> Result<Library> {
@@ -1303,7 +1303,11 @@ mod tests {
         lib.save(&dir).unwrap();
         let cached = Library::cached(&dir).unwrap();
         assert!(cached.is_liked("track"));
-        assert!(load(&dir, Some(&cached)).await.is_err());
+        assert!(
+            load(&Catalog::default(), &dir, Some(&cached))
+                .await
+                .is_err()
+        );
         lib.partial = true;
         lib.likes.clear();
         assert!(!lib.replaces(Some(&cached)));
@@ -1387,7 +1391,7 @@ mod tests {
         eprintln!("local library read {:?}", start.elapsed());
         let lib = tokio::time::timeout(
             std::time::Duration::from_secs(180),
-            load(&dir, cached.as_ref()),
+            load(&Catalog::default(), &dir, cached.as_ref()),
         )
         .await
         .unwrap()

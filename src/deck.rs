@@ -252,11 +252,16 @@ impl Player {
                             .child(crate::WrappedTitle(title.to_owned())),
                     )
                     .child(
-                        single_line()
-                            .text_color(rgb(if note.is_some() { 0xffbf91 } else { SECONDARY }))
-                            .line_height(px(18.))
-                            .text_size(px(13.))
-                            .child(byline),
+                        self.artist_link(
+                            "deck-artist",
+                            (note.is_none() && !show_album && p.uri.starts_with("spotify:track:"))
+                                .then(|| p.uri.clone()),
+                            byline,
+                            cx,
+                        )
+                        .text_color(rgb(if note.is_some() { 0xffbf91 } else { SECONDARY }))
+                        .line_height(px(18.))
+                        .text_size(px(13.)),
                     ),
             );
         row()
@@ -295,13 +300,14 @@ impl Player {
             .relative()
             .w_full()
             .flex()
-            .border_t_1()
-            .border_color(rgba(0xffffff26))
+            .when(!stage, |d| d.border_t_1().border_color(rgba(0xffffff26)))
             .on_mouse_down(MouseButton::Right, self.menu_handler(Target::Playing, cx))
-            .child(wash(
-                self.artwork.swatch(&self.playback.cover),
-                self.playback.playing,
-            ))
+            .when(!stage, |d| {
+                d.child(wash(
+                    self.artwork.swatch(&self.playback.cover),
+                    self.playback.playing,
+                ))
+            })
             .when(
                 self.prefs.finish != artwork::Finish::Original && !stage,
                 |d| {

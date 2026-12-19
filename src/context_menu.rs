@@ -41,7 +41,7 @@ impl Player {
                 let record = &self.detail.as_ref()?.record;
                 (&record.uri, None, record.can_play())
             }
-            Target::Song(i) if self.tab == Tab::Queue => {
+            Target::Song(i) if self.showing_queue() => {
                 let track = self.queue.get(i)?;
                 (&track.uri, Some(&track.album), true)
             }

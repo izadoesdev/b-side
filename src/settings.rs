@@ -1,3 +1,4 @@
+pub(crate) mod stats;
 use crate::{
     ACCENT, BG, BORDER, PANEL, Player, SECONDARY, Sort, TEXT,
     artwork::{self, Finish},
@@ -23,6 +24,7 @@ const FINISHES: [(Finish, &str); 3] = [
 #[serde(default)]
 pub struct Preferences {
     pub finish: Finish,
+    pub listening: bool,
     pub list: bool,
     pub sort: Sort,
     pub playlist_sort: Sort,
@@ -37,6 +39,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             finish: Finish::default(),
+            listening: true,
             list: false,
             sort: Sort::default(),
             playlist_sort: Sort::default(),
@@ -70,6 +73,7 @@ impl Preferences {
 enum Page {
     #[default]
     Closed,
+    Stats,
     Storage,
     Audio,
     Player,
@@ -79,7 +83,7 @@ enum Page {
 #[derive(Default)]
 pub struct SettingsState {
     page: Page,
-    scroll: [ScrollHandle; 4],
+    scroll: [ScrollHandle; 5],
     output: Option<crate::audio::Output>,
     reading_audio: bool,
     usage: Option<Usage>,
@@ -97,6 +101,7 @@ impl SettingsState {
             Page::Closed | Page::Player => 0,
             Page::Storage => 1,
             Page::Confirm(_) => 2,
+            Page::Stats => 4,
             Page::Audio => 3,
         }]
     }
@@ -172,6 +177,10 @@ impl Player {
             return;
         }
         self.settings.page = page;
+        if page == Page::Stats {
+            self.refresh_stats();
+            self.load_rankings(cx);
+        }
         self.settings.animate_toggle = None;
         if page == Page::Audio {
             self.refresh_audio(cx);
@@ -444,7 +453,7 @@ fn segments<T: Copy + PartialEq + 'static>(
                 .active(|s| s.bg(rgba(0xffffff20)))
                 .when(value != selected, |d| d.hover(|s| s.bg(rgba(0xffffff12))))
                 .h(px(27.))
-                .px(px(9.))
+                .px(px(if id == "panel" { 6. } else { 9. }))
                 .text_color(rgb(SECONDARY))
                 .when(value == selected, |d| {
                     d.bg(rgb(0x414141))
@@ -976,6 +985,7 @@ impl Player {
         let narrow = width < 484.;
         let pad = if narrow { 16. } else { 24. };
         let body = match page {
+            Page::Stats => self.stats_page(cx),
             Page::Audio => self.audio_page(narrow, cx),
             Page::Storage => self.storage_page(narrow, cx),
             Page::Player => self.player_page(narrow, cx),
@@ -994,7 +1004,7 @@ impl Player {
                     .font_weight(FontWeight::BOLD)
                     .child(if confirming {
                         "Storage"
-                    } else if width < 380. {
+                    } else if width < 430. {
                         ""
                     } else {
                         "Settings"
@@ -1007,6 +1017,7 @@ impl Player {
                         (Page::Player, "Player"),
                         (Page::Audio, "Audio"),
                         (Page::Storage, "Storage"),
+                        (Page::Stats, "Stats"),
                     ],
                     page,
                     Self::switch_page,
@@ -1034,6 +1045,7 @@ impl Player {
             .child(
                 div()
                     .id(match page {
+                        Page::Stats => "stats-page",
                         Page::Player => "player-page",
                         Page::Audio => "audio-page",
                         Page::Storage => "storage-page",

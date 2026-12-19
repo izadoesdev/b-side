@@ -46,7 +46,7 @@ impl Drop for Preload {
 pub struct Artwork {
     generation: u64,
     swatch: Option<(gpui::ImageId, gpui::Rgba)>,
-    backdrop: Option<(String, Arc<RenderImage>)>,
+    backdrop: Option<(gpui::ImageId, gpui::Entity<Backdrop>)>,
     cache: Arc<Cache>,
     prefetch: Option<Preload>,
     viewport: Option<(std::ops::Range<usize>, usize)>,
@@ -86,7 +86,7 @@ impl Artwork {
         self.invalidate_viewport();
         self.access = 0;
         if let Some((_, image)) = self.backdrop.take() {
-            cx.drop_image(image, None);
+            cx.drop_image(image.read(cx).texture.clone(), None);
         }
         for (_, (image, _)) in self.images.drain() {
             cx.drop_image(image, None);
@@ -111,24 +111,36 @@ impl Artwork {
         Some(color)
     }
 
-    // Only the lyrics view needs a full-window texture.
     pub fn backdrop(
         &mut self,
         url: &str,
-        finish: Finish,
+        playing: bool,
         cx: &mut App,
-    ) -> Option<Arc<RenderImage>> {
-        if let Some((source, image)) = &self.backdrop
-            && source == url
-        {
-            return Some(image.clone());
-        }
+    ) -> Option<gpui::Entity<Backdrop>> {
         let (cover, _) = self.images.get(url)?;
-        let image = halftone(cover, finish != Finish::Original)?;
-        if let Some((_, old)) = self.backdrop.replace((url.into(), image.clone())) {
-            cx.defer(move |cx| cx.drop_image(old, None));
+        if let Some((id, view)) = &self.backdrop
+            && *id == cover.id
+        {
+            if view.read(cx).playing != playing {
+                view.update(cx, |bg, cx| {
+                    bg.playing = playing;
+                    cx.notify()
+                });
+            }
+            return Some(view.clone());
         }
-        Some(image)
+        let texture = blurred_cover(cover)?;
+        let view = cx.new(|_| Backdrop {
+            texture,
+            playing,
+            phase: 0.,
+            tick: None,
+        });
+        if let Some((_, old)) = self.backdrop.replace((cover.id, view.clone())) {
+            let texture = old.read(cx).texture.clone();
+            cx.defer(move |cx| cx.drop_image(texture, None));
+        }
+        Some(view)
     }
 
     pub fn invalidate_viewport(&mut self) {
@@ -375,26 +387,110 @@ fn cover_ink(cover: &RenderImage) -> Option<[u8; 3]> {
     Some([b, g, r].map(|v| (v as u16 * 3 / 4 + 52) as u8))
 }
 
-fn halftone(cover: &RenderImage, dither: bool) -> Option<Arc<RenderImage>> {
-    let ink = cover_ink(cover)?;
-    // One texel per Bayer cell. GPUI scales the wash to the window.
-    let texture = image::RgbaImage::from_fn(180, 120, |x, y| {
-        let u = (x as f32 + 0.5) / 180.;
-        let v = (y as f32 + 0.5) / 120.;
-        let fade = (1. - u).powi(2) * (0.42 + 0.58 * v);
-        let dot = (BAYER[y as usize & 3][x as usize & 3] as f32 + 0.5) / 16.;
-        let distance = (u - 0.27).powi(2) + (v - 0.4).powi(2);
-        let wash = 2. + (1. - distance * 1.55).max(0.) * 11.;
-        let alpha = if !dither {
-            0.
-        } else if dot < fade * 0.86 {
-            29.
-        } else {
-            8.
+// Interpolate a short loop of low-resolution distortion maps instead of blurring every frame.
+const FLOW: usize = 20;
+fn blurred_cover(cover: &RenderImage) -> Option<Arc<RenderImage>> {
+    let size = cover.size(0);
+    let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+        size.width.0 as u32,
+        size.height.0 as u32,
+        cover.as_bytes(0)?,
+    )?;
+    let source = image::imageops::thumbnail(&source, 24, 24);
+    let mut small = image::imageops::blur(&source, 1.75);
+    // Recover vivid details (often lettering) that disappear during the blur.
+    let ink = cover_ink(cover)?.map(f32::from);
+    let high = ink[0].max(ink[1]).max(ink[2]);
+    let tint = ink.map(|v| (high - v) / high.max(1.));
+    for pixel in small.pixels_mut() {
+        let [b, g, r, _] = pixel.0.map(f32::from);
+        let luma = 0.21 * r + 0.72 * g + 0.07 * b;
+        let gain = 1.85 / (1. + luma * 0.008);
+        let neutral = (1. - (r.max(g).max(b) - r.min(g).min(b)) / 65.).clamp(0., 1.);
+        for (c, absorb) in pixel.0[..3].iter_mut().zip(tint) {
+            let color = (luma + (*c as f32 - luma) * 3.1).max(0.);
+            *c = (7. + gain * color * (1. - neutral * absorb)) as u8;
+        }
+        pixel.0[3] = 255;
+    }
+    let frames = (0..FLOW)
+        .map(|i| {
+            let t = i as f32 * std::f32::consts::TAU / FLOW as f32;
+            let field = image::RgbaImage::from_fn(44, 30, |x, y| {
+                let u = x as f32 / 43.;
+                let v = y as f32 / 29.;
+                let a = 0.18 * (t + 3.8 * v - 1.6 * u).sin() + 0.09 * (t * 2. - 5. * v).cos();
+                let b = 0.21 * (t + 4.5 * u + 1.1 * v).cos() + 0.07 * (t * 2. + 5. * u).sin();
+                let sx = (0.12 + 0.76 * u + a).clamp(0., 1.);
+                let sy = (0.12 + 0.76 * v + b).clamp(0., 1.);
+                image::imageops::interpolate_bilinear(&small, 23. * sx, 23. * sy).unwrap()
+            });
+            Frame::new(field)
+        })
+        .collect::<Vec<_>>();
+    Some(Arc::new(RenderImage::new(frames)))
+}
+
+pub struct Backdrop {
+    texture: Arc<RenderImage>,
+    playing: bool,
+    phase: f32,
+    tick: Option<gpui::Task<()>>,
+}
+
+impl gpui::Render for Backdrop {
+    fn render(&mut self, w: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::{canvas, linear_color_stop, linear_gradient, rgba};
+        // A hidden stage stops scheduling frames as soon as it leaves the render tree.
+        if self.playing && w.is_window_active() && self.tick.is_none() {
+            self.tick = Some(cx.spawn(async move |this, cx| {
+                smol::Timer::after(Duration::from_millis(66)).await;
+                let _ = this.update(cx, |bg, cx| {
+                    bg.tick = None;
+                    if bg.playing {
+                        bg.phase = (bg.phase + 0.066) % FLOW as f32;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        let frame = self.phase as usize;
+        let layer = |index: usize| {
+            let texture = self.texture.clone();
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let _ = window.paint_image(bounds, Default::default(), texture, index, false);
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full()
         };
-        image::Rgba([ink[0], ink[1], ink[2], (wash + fade * alpha) as u8])
-    });
-    Some(Arc::new(RenderImage::new([Frame::new(texture)])))
+        let narrow = f32::from(w.viewport_size().width) < 720.;
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .child(layer(frame))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(self.phase.fract())
+                    .child(layer((frame + 1) % FLOW)),
+            )
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                100.,
+                linear_color_stop(rgba(if narrow { 0x05050964 } else { 0x05050920 }), 0.),
+                linear_color_stop(rgba(0x05050973), 0.84),
+            )))
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x08080c00), 0.51),
+                linear_color_stop(rgba(0x08080c72), 1.),
+            )))
+    }
 }
 
 struct Cache {
@@ -601,7 +697,7 @@ impl Player {
         cols: usize,
         cx: &mut Context<Self>,
     ) {
-        if self.tab == Tab::Albums && self.page_detail().is_some() {
+        if !self.searching() && self.tab == Tab::Albums && self.page_detail().is_some() {
             return;
         }
         let viewport = (rows.clone(), cols);
@@ -626,7 +722,7 @@ impl Player {
         let covers = indices
             .filter_map(|i| {
                 let index = self.visible[i];
-                let cover = if self.tab == Tab::Queue {
+                let cover = if self.showing_queue() {
                     &self.queue[index].cover
                 } else if songs {
                     &self.song(self.track_uri(index)?)?.cover
@@ -819,7 +915,7 @@ mod tests {
             sample("waveforms", &mut |i| {
                 waveform(&library.albums[i].uri, &cues)
             });
-            sample("backdrops", &mut |_| halftone(&art, true).unwrap());
+            sample("backdrops", &mut |_| blurred_cover(&art).unwrap());
         }
     }
 
@@ -889,7 +985,7 @@ mod tests {
                 Arc::new(RenderImage::new([Frame::new(data)])),
             );
             assert!(!art.needs_fetch("track"));
-            let backdrop = halftone(&art.images["track"].0, true).unwrap();
+            let backdrop = blurred_cover(&art.images["track"].0).unwrap();
             assert!(backdrop.as_bytes(0).unwrap().len() <= 120_000);
             let color = art.swatch("track").unwrap();
             assert_eq!(color.r > color.b, bgra[2] > bgra[0]);
@@ -960,11 +1056,30 @@ mod tests {
         );
         let raw = decode(png.get_ref(), Finish::Original).unwrap();
         assert_eq!(&raw.as_bytes(0).unwrap()[..4], &[176, 120, 80, 200]);
-        let original = halftone(&raw, false).unwrap();
-        let corners = original.as_bytes(0).unwrap();
-        assert!(corners[3] > 0 && *corners.last().unwrap() > 0);
-        let wash = halftone(&raw, true).unwrap();
-        let dots = wash.as_bytes(0).unwrap().as_chunks::<4>().0;
-        assert!(dots[0][3] > dots[719][3]);
+        let wash = blurred_cover(&raw).unwrap();
+        let pixels = wash.as_bytes(0).unwrap().as_chunks::<4>().0;
+        assert!(
+            pixels
+                .iter()
+                .all(|[b, g, r, a]| b > g && g > r && *a == 255)
+        );
+    }
+
+    #[test]
+    fn backdrop_preserves_both_sides_of_the_cover() {
+        let cover = image::RgbaImage::from_fn(64, 64, |x, _| {
+            image::Rgba(if x < 32 {
+                [0, 0, 220, 255]
+            } else {
+                [200, 0, 0, 255]
+            })
+        });
+        let wash = blurred_cover(&RenderImage::new([Frame::new(cover)])).unwrap();
+        let pixels = wash.as_bytes(0).unwrap().as_chunks::<4>().0;
+        assert!(pixels[0][2] > pixels[0][0]);
+        assert!(pixels[43][0] > pixels[43][2]);
+        assert!(pixels.iter().any(|p| p[0] > 50 && p[2] > 50));
+        assert_ne!(wash.as_bytes(0), wash.as_bytes(FLOW / 2));
+        assert!(wash.as_bytes(0).unwrap().len() * FLOW <= 120_000);
     }
 }

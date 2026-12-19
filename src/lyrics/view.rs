@@ -64,9 +64,9 @@ impl Layout {
         let sleeve = (column * 0.775).min(height * 0.62).floor();
         let inset = (stage * 0.034).clamp(22., 54.).round();
         let width = (width - 2. * margin - column - inset).max(1.);
-        let base = (width * if full { 0.079 } else { 0.073 })
+        let base = (width * if full { 0.087 } else { 0.081 })
             .clamp(24., 76.)
-            .min((height / 8.4).max(21.));
+            .min((height / 7.8).max(21.));
         let font = (base * (1. + 0.12 * f32::from(zoom)))
             .round()
             .clamp(16., 92.);
@@ -224,15 +224,15 @@ impl Lyrics {
 
 // A static, grooved record slips out from behind the jacket. No animation timer.
 fn vinyl(side: f32) -> impl IntoElement {
-    let diameter = px((side * 0.965).round());
+    let diameter = px((side * 0.985).round());
     canvas(
         |_, _, _| (),
         |bounds, _, w, _| {
             let radius = bounds.size.width / 2.;
             let vinyl = linear_gradient(
-                156.,
-                linear_color_stop(rgb(0x4f535a), 0.1),
-                linear_color_stop(rgb(0x101012), 0.65),
+                164.,
+                linear_color_stop(rgb(0x55565b), 0.23),
+                linear_color_stop(rgb(0x080809), 0.55),
             );
             w.paint_quad(
                 fill(bounds, vinyl)
@@ -240,8 +240,8 @@ fn vinyl(side: f32) -> impl IntoElement {
                     .border_widths(px(1.))
                     .border_color(rgba(0xffffff43)),
             );
-            for i in 0..16 {
-                let inset = radius * (0.032 + i as f32 * 0.024);
+            for i in 0..24 {
+                let inset = radius * (0.021 + i as f32 * 0.017);
                 w.paint_quad(
                     outline(
                         bounds.inset(inset),
@@ -328,13 +328,13 @@ impl Player {
             .overflow_hidden()
             .when(layout.column > 0., |d| {
                 let side = layout.sleeve;
-                let title = (side * 0.086).clamp(19., 38.).round();
+                let title = (side * 0.096).clamp(19., 42.).round();
                 let artist = (title * 0.67).clamp(14., 23.).round();
                 let sleeve_width = px((side * 1.205).round());
                 let cover = self
                     .art(&self.playback.cover.clone(), side, cx)
                     .rounded(px((side * 0.027).clamp(6., 14.)))
-                    .shadow_lg();
+                    .shadow_xl();
                 d.child(
                     div()
                         .w(px(layout.column))
@@ -852,6 +852,37 @@ impl Lyrics {
                     cx.notify();
                 }
             }));
+        if follow && active.is_none() && !self.floating {
+            let first = sheet.lines[0].start;
+            let left = first.saturating_sub(ms);
+            let top = -offset - 48.;
+            if top >= 0. && left > 0 {
+                let seek = first.saturating_add_signed(-self.offset);
+                let next = ms + (left - 1) % 1000 + 1;
+                wake_at = Some(next);
+                body = body.child(
+                    row()
+                        .absolute()
+                        .id("intro")
+                        .left(px(layout.inset))
+                        .top(px(top))
+                        .gap(px(8.))
+                        .h(px(32.))
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ACCENT))
+                        .hover(|d| d.text_color(rgb(TEXT)))
+                        .tooltip(hint("Jump to the first lyric"))
+                        .child(icon("M5 5L15 12L5 19ZM18 5V19", 16., ACCENT, false))
+                        .child(format!(
+                            "Skip intro · {}",
+                            crate::clock(left.div_ceil(1000).saturating_mul(1000))
+                        ))
+                        .on_click(cx.listener(move |v, _, _, cx| v.seek(seek, cx))),
+                );
+            }
+        }
         let start = self.rows.partition_point(|r| r.top + r.height < offset);
         for (index, r) in self.rows.iter().enumerate().skip(start) {
             let midpoint = if r.height > viewport {
@@ -894,7 +925,7 @@ impl Lyrics {
             } else {
                 // Keep the upcoming phrase readable while completed lines recede.
                 let near = 1. - smooth(distance.abs() / (viewport * 0.56));
-                let resting = 0.26 + near * if distance < 0. { 0.13 } else { 0.34 };
+                let resting = 0.16 + near * if distance < 0. { 0.19 } else { 0.47 };
                 let peak = if words.is_some() || active.is_none() {
                     0.52
                 } else {
@@ -902,7 +933,7 @@ impl Lyrics {
                 };
                 resting + (peak - resting) * focus
             };
-            let inset = layout.inset - focus * layout.font * 0.11;
+            let inset = layout.inset - focus * (layout.font * 0.24).min(layout.inset * 0.35);
             let seek = line.start.saturating_add_signed(-self.offset);
             let fade_edges =
                 !(self.floating || playing && follow && y >= 0. && y + r.height <= viewport);
@@ -940,11 +971,15 @@ impl Lyrics {
                             .justify_center()
                             .when(playing, |d| {
                                 d.child(
-                                    div()
-                                        .w(px(3.))
-                                        .h(px(layout.font * 0.80))
-                                        .rounded_full()
-                                        .bg(rgb(ACCENT))
+                                    row()
+                                        .gap(px(2.))
+                                        .children([0.38, 0.78, 0.54].into_iter().map(|scale| {
+                                            div()
+                                                .w(px(2.))
+                                                .h(px(layout.font * scale))
+                                                .rounded_full()
+                                                .bg(rgb(ACCENT))
+                                        }))
                                         .opacity(if follow { focus * fade } else { 0.82 }),
                                 )
                             })
@@ -993,8 +1028,8 @@ impl Lyrics {
             .size_full()
             .flex()
             .flex_col()
-            .when(!self.floating, |d| d.child(self.tools(&sheet, &layout, cx)))
             .child(body)
+            .when(!self.floating, |d| d.child(self.tools(&sheet, &layout, cx)))
     }
 }
 

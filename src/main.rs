@@ -1,3 +1,4 @@
+mod artist;
 mod artwork;
 mod audio;
 mod context_menu;
@@ -20,6 +21,7 @@ actions!(
     [
         Quit,
         Settings,
+        Statistics,
         RevealSetting,
         Hide,
         Paste,
@@ -96,6 +98,8 @@ fn main() {
             KeyBinding::new("cmd-shift-l", Layout, None),
             KeyBinding::new("cmd-r", Refresh, None),
             KeyBinding::new("cmd-f", Find, None),
+            KeyBinding::new("cmd-i", Statistics, None),
+            KeyBinding::new("cmd-k", Find, None),
             KeyBinding::new("cmd-2", Queue, None),
             KeyBinding::new("cmd-1", Browse, None),
             KeyBinding::new("cmd-3", Playlists, None),
@@ -132,6 +136,7 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("Back", GoBack),
                     MenuItem::action("Search", Find),
+                    MenuItem::action("Listening Statistics", Statistics),
                     MenuItem::action("Refresh Library", Refresh),
                     MenuItem::separator(),
                     MenuItem::action("Like or Unlike Song", LikeSong),
@@ -348,7 +353,40 @@ struct Detail {
     error: Option<&'static str>,
 }
 
+#[derive(Default)]
+struct Search {
+    artists: artist::History,
+    origin: Option<(UniformListScrollHandle, Rows)>,
+    scoped: bool,
+    catalog: Arc<library::Catalog>,
+    task: Option<tokio::task::AbortHandle>,
+    hits: Arc<library::Hits>,
+    recent: indexmap::IndexMap<String, (Instant, Arc<library::Hits>)>,
+    ids: Vec<String>,
+    error: Option<&'static str>,
+}
+
+impl Search {
+    const INSTANT: usize = 4;
+    fn merge(&mut self, hits: Arc<library::Hits>) {
+        // Pin the instant matches. Put Spotify above the rest of the library.
+        let split = self.ids.len().min(Self::INSTANT);
+        let mut rest = self.ids.split_off(split);
+        rest.retain(|id| !hits.contains_key(id));
+        for id in hits.keys() {
+            if !self.ids[..split].contains(id) {
+                self.ids.push(id.clone());
+            }
+        }
+        self.ids.append(&mut rest);
+        self.hits = hits;
+    }
+}
+
 struct Player {
+    stats: settings::stats::Stats,
+    artist: Option<artist::ArtistPage>,
+    search: Search,
     focus: FocusHandle,
     runtime: tokio::runtime::Runtime,
     audio: Option<Audio>,
@@ -428,6 +466,9 @@ impl Player {
             last_refresh: None,
             sync_warning: None,
             query: String::new(),
+            search: Search::default(),
+            stats: Default::default(),
+            artist: None,
             editing: false,
             cursor: None,
             hovered_tile: None,
@@ -461,6 +502,7 @@ impl Player {
             async {}
         })
         .detach();
+        Self::start_stats(cx);
         player.start(cx);
         player.refreshing = true;
         let cached = player
@@ -538,7 +580,7 @@ impl Player {
                                 this.queue = queue;
                                 this.prefetch_queue(cx);
                                 this.sync_lyrics(cx);
-                                if this.tab == Tab::Queue {
+                                if this.showing_queue() {
                                     this.filter();
                                 }
                                 if this.tab == Tab::Queue || this.is_songs() {
@@ -563,6 +605,7 @@ impl Player {
             }
             let _ = this.update(cx, |this, cx| {
                 this.audio.take();
+                this.sample_stats(None);
                 this.playback.playing = false;
                 this.timeline.update(cx, |s, cx| {
                     s.sync(s.value(), this.playback.duration, false, cx)
@@ -629,6 +672,12 @@ impl Player {
         }
         self.refreshing = true;
         let old = self.library.clone();
+        if sign_in {
+            self.reset_rankings();
+            self.reset_filter(cx);
+            self.search = Search::default();
+        }
+        let catalog = self.search.catalog.clone();
         let task = self.runtime.spawn(async move {
             let dir = spotify::directory();
             if sign_in {
@@ -638,7 +687,7 @@ impl Player {
             }
             let library = tokio::time::timeout(
                 Duration::from_secs(180),
-                library::load(&dir, old.as_deref()),
+                library::load(&catalog, &dir, old.as_deref()),
             )
             .await
             .map_err(|_| "Library request timed out")??;
@@ -681,6 +730,7 @@ impl Player {
     }
 
     fn apply(&mut self, playback: Playback, cx: &mut Context<Self>) {
+        self.sample_stats(Some(&playback));
         self.timeline.update(cx, |s, cx| {
             if self.playback.uri != playback.uri || self.playback.duration != playback.duration {
                 s.reset_waveform(cx);
@@ -799,10 +849,11 @@ impl Player {
     }
     fn song(&self, id: &str) -> Option<&Song> {
         self.library
-            .as_ref()?
-            .songs
-            .get(id)
+            .as_ref()
+            .and_then(|lib| lib.songs.get(id))
             .or_else(|| self.detail.as_ref()?.extra.get(id))
+            .or_else(|| self.search.hits.get(id))
+            .or_else(|| self.artist.as_ref()?.songs()?.get(id))
     }
 
     fn location(&mut self) -> Location {
@@ -865,6 +916,12 @@ impl Player {
             self.notify_library(cx);
             return;
         }
+        if self.artist.is_some() {
+            return self.artist_back(cx);
+        }
+        if self.search.origin.is_some() {
+            return self.reset_filter(cx);
+        }
         if self.detail.is_none() {
             return;
         }
@@ -889,6 +946,9 @@ impl Player {
     }
 
     fn expanded(&self) -> Option<(usize, usize)> {
+        if self.searching() {
+            return None;
+        }
         let d = self.detail.as_ref()?;
         match d.origin {
             OpenedFrom::Row(row) => Some((row, d.record.items.len())),
@@ -910,6 +970,10 @@ impl Player {
     }
 
     fn open_record(&mut self, tab: Tab, index: usize, row: Option<usize>, cx: &mut Context<Self>) {
+        self.close_artist();
+        if row.is_none() && self.search.origin.is_some() {
+            self.reset_filter(cx);
+        }
         if let Some(row) = row
             && self.expanded().is_some_and(|(i, _)| i == row)
         {
@@ -1018,8 +1082,87 @@ impl Player {
     }
 
     fn is_songs(&self) -> bool {
-        self.tab == Tab::Songs || self.page_detail().is_some()
+        self.searching() || self.tab == Tab::Songs || self.page_detail().is_some()
     }
+    fn searching(&self) -> bool {
+        self.artist.is_some() || self.search.origin.is_some() && !self.search.scoped
+    }
+
+    fn showing_queue(&self) -> bool {
+        self.tab == Tab::Queue && !self.searching()
+    }
+
+    fn lookup(&mut self, cx: &mut Context<Self>) {
+        if let Some(task) = self.search.task.take() {
+            task.abort();
+        }
+        self.search.error = None;
+        self.search
+            .recent
+            .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
+        self.search.hits = Arc::default();
+        self.search.ids.clear();
+        let text = self.query.trim();
+        if text.is_empty() {
+            return;
+        }
+        let query = library::Query::parse(text);
+        if let Some(lib) = &self.library {
+            self.search.ids.extend(query.local(lib).cloned());
+            let key = library::search_key(text.to_owned());
+            if let Some(i) = self
+                .search
+                .ids
+                .iter()
+                .position(|id| lib.song_search[id].starts_with(&key))
+            {
+                self.search.ids[..=i].rotate_right(1);
+            }
+        }
+        let key = text.to_lowercase();
+        if let Some((_, hits)) = self.search.recent.get(&key) {
+            self.search.merge(hits.clone());
+            return;
+        }
+        let catalog = self.search.catalog.clone();
+        let job = self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(95)).await;
+            tokio::time::timeout(Duration::from_secs(12), catalog.search(&query))
+                .await
+                .unwrap_or(Err("Spotify search timed out"))
+        });
+        let handle = job.abort_handle();
+        let id = handle.id();
+        self.search.task = Some(handle);
+        cx.spawn(async move |this, cx| {
+            let result = job.await.unwrap_or(Err("Couldn’t search Spotify"));
+            let _ = this.update(cx, |p, cx| {
+                if p.search.task.as_ref().is_none_or(|h| h.id() != id) {
+                    return;
+                }
+                p.search.task = None;
+                let cursor = p.cursor;
+                match result {
+                    Ok(hits) => {
+                        let hits = Arc::new(hits);
+                        p.search.recent.insert(key, (Instant::now(), hits.clone()));
+                        if p.search.recent.len() > 12 {
+                            p.search.recent.shift_remove_index(0);
+                        }
+                        p.search.merge(hits);
+                    }
+                    Err(message) => p.search.error = Some(message),
+                }
+                if p.searching() && p.artist.is_none() {
+                    p.filter();
+                    p.cursor = cursor;
+                    p.notify_library(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn filter(&mut self) {
         self.hovered_tile = None;
         self.artwork.invalidate_viewport();
@@ -1028,7 +1171,18 @@ impl Player {
         let matches = library::matcher(&query);
         let mut visible = std::mem::take(&mut self.visible);
         visible.clear();
-        if self.tab == Tab::Queue {
+        if let Some(page) = &self.artist {
+            visible.extend(0..page.songs().map_or(0, library::Hits::len));
+        } else if self.searching() {
+            let count = self.search.ids.len();
+            visible.extend(
+                0..if self.search.task.is_some() {
+                    count.min(Search::INSTANT)
+                } else {
+                    count
+                },
+            );
+        } else if self.tab == Tab::Queue {
             visible.extend(
                 self.queue
                     .iter()
@@ -1119,7 +1273,8 @@ impl Player {
                 }
             }
         }
-        if let Some(detail) = &mut self.detail
+        if !self.searching()
+            && let Some(detail) = &mut self.detail
             && let OpenedFrom::Row(row) = &mut detail.origin
         {
             if let Some(index) = self.library.as_ref().and_then(|lib| {
@@ -1142,12 +1297,32 @@ impl Player {
     }
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
+        self.close_artist();
+        if self.query.is_empty() {
+            if let Some(task) = self.search.task.take() {
+                task.abort();
+            }
+            self.search.scoped = false;
+            if let Some((scroll, rows)) = self.search.origin.take() {
+                self.scroll = scroll;
+                self.rows = rows;
+            }
+        } else {
+            let old = std::mem::replace(&mut self.scroll, UniformListScrollHandle::new());
+            self.search.origin.get_or_insert((old, self.rows));
+            if self.searching() {
+                self.lookup(cx);
+            }
+        }
         self.selected = false;
         self.filter();
-        self.scroll = UniformListScrollHandle::new();
         self.notify_library(cx);
     }
     fn switch(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.close_artist();
+        if self.search.origin.is_some() {
+            self.reset_filter(cx);
+        }
         if self.at_tab_root(tab) {
             if self.lyrics.is_some() || self.saves.picker.is_some() {
                 self.go_back(cx);
@@ -1297,7 +1472,8 @@ impl Player {
                 return self.switch(TABS[i].0, cx);
             }
             "escape"
-                if self.floating_lyrics.is_some()
+                if self.artist.is_some()
+                    || self.floating_lyrics.is_some()
                     || self.detail.is_some() && self.query.is_empty() =>
             {
                 return self.go_back(cx);
@@ -1348,7 +1524,7 @@ impl Player {
                 {
                     return;
                 }
-                if self.selected {
+                if self.selected || self.artist.is_some() && !self.editing {
                     self.query.clear();
                 }
                 self.editing = true;
@@ -1359,6 +1535,12 @@ impl Player {
     }
 
     fn track_uri(&self, index: usize) -> Option<&str> {
+        if let Some(page) = &self.artist {
+            return page.songs()?.get_index(index).map(|(id, _)| id.as_str());
+        }
+        if self.searching() {
+            return self.search.ids.get(index).map(String::as_str);
+        }
         if self.tab == Tab::Queue {
             self.queue.get(index).map(|t| t.uri.as_str())
         } else if let Some(detail) = &self.detail {
@@ -1794,7 +1976,13 @@ impl Player {
                 }
             })
         };
-        let title = TABS[self.tab as usize].1;
+        let title = if self.artist.is_some() {
+            "Artist"
+        } else if self.searching() {
+            "Search"
+        } else {
+            TABS[self.tab as usize].1
+        };
         let settings = || {
             button("settings")
                 .tooltip(hint("Settings   ⌘,"))
@@ -1805,7 +1993,7 @@ impl Player {
             .when(mini, |d| d.bg(rgb(RAIL)))
             .pr(px(gutter(width).max(12.)-4.))
             .when(rail>0., |d| {
-                let origin = self.page_detail().and_then(|detail| match &detail.origin {
+                let origin = self.page_detail().filter(|_|!self.searching()).and_then(|detail| match &detail.origin {
                     OpenedFrom::Page(location) => Some(location.tab),
                     OpenedFrom::Row(_) => None,
                 });
@@ -1816,7 +2004,7 @@ impl Player {
                     .when(origin.is_some(),|d| d.child(self.back_button(cx)))
                     .child(div().text_size(px(if origin.is_some(){15.}else{21.}))
                         .font_weight(FontWeight::BOLD).child(heading))
-                    .when(origin.is_none() && self.library.is_some(),|d| d.child(
+                    .when(origin.is_none() && self.artist.is_none() && self.library.is_some(),|d| d.child(
                         div().pt(px(5.)).font(number_font()).text_color(rgb(MUTED))
                             .text_size(px(13.)).child(count(self.visible.len())))))
             })
@@ -1925,11 +2113,16 @@ impl Player {
                     .when(!selected, |d| {
                         d.hover(|d| d.bg(rgba(0xffffff0b)).text_color(rgb(TEXT)))
                     })
-                    .when(!self.at_tab_root(tab), |d| {
-                        d.cursor_pointer()
-                            .active(|d| d.bg(rgba(0xffffff15)))
-                            .on_click(cx.listener(move |p, _, _, cx| p.switch(tab, cx)))
-                    })
+                    .when(
+                        self.artist.is_some()
+                            || self.search.origin.is_some()
+                            || !self.at_tab_root(tab),
+                        |d| {
+                            d.cursor_pointer()
+                                .active(|d| d.bg(rgba(0xffffff15)))
+                                .on_click(cx.listener(move |p, _, _, cx| p.switch(tab, cx)))
+                        },
+                    )
                     .text_color(rgb(color))
                     .text_size(px(if side { 14. } else { 13. }))
                     .font_weight(if selected {
@@ -2102,12 +2295,18 @@ impl Player {
                     .on_click(cx.listener(|p, _, w, cx| p.toggle_settings(w, cx))),
             )
             .child(div().flex_1())
+            .child(
+                button("statistics")
+                    .tooltip(hint("Listening stats   ⌘I"))
+                    .child(icon("M5 20V12M12 20V4M19 20V8", 17., SECONDARY, false))
+                    .on_click(cx.listener(|p, _, w, cx| p.open_stats(w, cx))),
+            )
             .child(self.refresh_button(cx))
     }
 
     fn search(&self, width: f32, wide: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let field_width = if wide {
-            (width * 0.26).round().clamp(198., 310.)
+            (width * 0.34).round().clamp(220., 410.)
         } else {
             (width - 206.).min(286.)
         };
@@ -2143,7 +2342,12 @@ impl Player {
                     p.notify_library(cx);
                 }
             }))
-            .child(icon(SEARCH, 15., MUTED, false))
+            .child(icon(
+                SEARCH,
+                15.,
+                if self.editing { ACCENT } else { MUTED },
+                false,
+            ))
             .child(
                 row()
                     .flex_1()
@@ -2169,15 +2373,8 @@ impl Player {
                                         .child(if empty {
                                             if collapsed {
                                                 "Search".into()
-                                            } else if self.is_songs() {
-                                                "Search songs".into()
                                             } else {
-                                                match self.tab {
-                                                    Tab::Albums => "Search albums",
-                                                    Tab::Playlists => "Search playlists",
-                                                    _ => "Search queue",
-                                                }
-                                                .into()
+                                                "Search music".into()
                                             }
                                         } else {
                                             self.query.clone()
@@ -2210,6 +2407,9 @@ impl Player {
         grid_fits: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.artist.is_some() {
+            return self.artist_header(width, height, cx);
+        }
         let inset = gutter(width);
         let mut bar = row()
             .px(px(inset))
@@ -2218,6 +2418,68 @@ impl Player {
             .h(px(filter_height(width)))
             .text_size(px(13.))
             .text_color(rgb(SECONDARY));
+        if self.search.origin.is_some() {
+            let scope = if self.page_detail().is_some() {
+                "This list"
+            } else {
+                match self.tab {
+                    Tab::Albums => "Albums",
+                    Tab::Playlists => "Playlists",
+                    Tab::Queue => "Queue",
+                    Tab::Songs if self.source == Source::Likes => "Liked songs",
+                    Tab::Songs => "Library",
+                }
+            };
+            for (local, label) in [(false, "All music"), (true, scope)] {
+                let active = local == self.search.scoped;
+                bar = bar.child(
+                    row()
+                        .id(("search-scope", local as usize))
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(px(8.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(active, |d| d.bg(rgb(PANEL)).text_color(rgb(TEXT)))
+                        .when(!active, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.text_color(rgb(TEXT)))
+                                .on_click(cx.listener(move |p, _, _, cx| {
+                                    p.search.scoped = local;
+                                    p.editing = true;
+                                    p.query_changed(cx);
+                                }))
+                        })
+                        .child(label),
+                );
+            }
+            if self.searching()
+                && let Some((uri, song)) = self.search.hits.first()
+                && !song.artist.is_empty()
+            {
+                bar = bar.child(
+                    self.artist_link("artist-result", Some(uri.clone()), song.artist.clone(), cx)
+                        .flex_1()
+                        .min_w_0()
+                        .text_right()
+                        .text_color(rgb(ACCENT)),
+                );
+            } else {
+                bar = bar.child(div().flex_1());
+            }
+            if self.searching() && !self.visible.is_empty() {
+                if self.search.task.is_some() {
+                    bar = bar.child(div().text_size(px(12.)).child("Searching…"));
+                } else if self.search.error.is_some() {
+                    bar = bar.child(
+                        button("retry-search")
+                            .child(icon(REFRESH, 16., ACCENT, false))
+                            .tooltip(hint("Retry Spotify"))
+                            .on_click(cx.listener(|p, _, _, cx| p.query_changed(cx))),
+                    );
+                }
+            }
+            return bar;
+        }
         if let Some(detail) = self.page_detail() {
             let a = &detail.record;
             let tracks = track_count(a.tracks);
@@ -2254,6 +2516,7 @@ impl Player {
             let cover = a.cover.clone();
             let title = a.name.clone();
             let artist = a.artist.clone();
+            let artist_seed = a.uri.clone();
             if detail.loading {
                 caption = "Loading tracks…".into();
             }
@@ -2341,14 +2604,18 @@ impl Player {
                         )
                         .when(!artist.is_empty(), |d| {
                             d.child(
-                                single_line()
-                                    .id("record-artist")
-                                    .tooltip(hint(artist.clone()))
-                                    .mt(px(if compact { 2. } else { 5. }))
-                                    .text_size(px(if compact { 13. } else { 16. }))
-                                    .text_color(rgb(TEXT))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(artist),
+                                self.artist_link(
+                                    "record-artist",
+                                    artist_seed
+                                        .starts_with("spotify:album:")
+                                        .then_some(artist_seed),
+                                    artist,
+                                    cx,
+                                )
+                                .mt(px(if compact { 2. } else { 5. }))
+                                .text_size(px(if compact { 13. } else { 16. }))
+                                .text_color(rgb(TEXT))
+                                .font_weight(FontWeight::MEDIUM),
                             )
                         })
                         .when(!small, |d| {
@@ -2453,9 +2720,6 @@ impl Player {
             return div();
         }
         bar = bar.child(div().flex_1());
-        if !wide && !self.query.is_empty() && width >= 680. {
-            bar = bar.child(format!("{} found", count(self.visible.len())));
-        }
         if self.tab == Tab::Songs && self.source == Source::Likes && self.query.is_empty() {
             let active = self.active(&lib.liked);
             let uri = lib.liked.clone();
@@ -2557,6 +2821,7 @@ impl Player {
         } else {
             a.artist.clone()
         };
+        let seed = (self.tab == Tab::Albums).then(|| a.uri.clone());
         let cover = self.art(&a.cover.clone(), side, cx);
         div()
             .id(("album", index))
@@ -2613,13 +2878,10 @@ impl Player {
                     .child(WrappedTitle(title)),
             )
             .child(
-                single_line()
-                    .id(("caption", index))
+                self.artist_link(("caption", index), seed, caption, cx)
                     .text_color(rgb(SECONDARY))
                     .text_size(px(12.5))
-                    .line_height(px(18.))
-                    .tooltip(hint(caption.clone()))
-                    .child(caption),
+                    .line_height(px(18.)),
             )
             .on_mouse_down(
                 MouseButton::Right,
@@ -2680,7 +2942,7 @@ impl Player {
     }
 
     fn line_height(&self) -> f32 {
-        if self.tab == Tab::Albums && self.page_detail().is_some() {
+        if !self.searching() && self.tab == Tab::Albums && self.page_detail().is_some() {
             46.
         } else {
             54.
@@ -2697,8 +2959,8 @@ impl Player {
             self.visible[position]
         };
         let song = nested || self.is_songs();
-        let album = self.tab == Tab::Albums && song;
-        let queue = self.tab == Tab::Queue;
+        let album = !self.searching() && self.tab == Tab::Albums && song;
+        let queue = self.showing_queue();
         let uri = song.then(|| self.track_uri(index).unwrap_or_default());
         let separate_album = (song || queue) && !album && width >= 670.;
         let compact = width < 480.;
@@ -2805,6 +3067,13 @@ impl Player {
                     .unwrap_or_default()
             }
         });
+        let profile_id = if collection && self.tab == Tab::Albums {
+            Some(self.collection()[index].uri.clone())
+        } else {
+            target
+                .filter(|id| id.starts_with("spotify:track:"))
+                .map(str::to_owned)
+        };
         let leading = if album {
             row()
                 .w(px(30.))
@@ -2903,21 +3172,19 @@ impl Player {
                     )
                     .when(!artist.is_empty(), |d| {
                         d.child(
-                            single_line()
-                                .id("row-artist")
-                                .tooltip(hint(artist.clone()))
+                            self.artist_link("row-artist", profile_id.clone(), artist, cx)
                                 .text_size(px(13.))
                                 .line_height(px(18.))
-                                .text_color(rgb(SECONDARY))
-                                .child(artist),
+                                .text_color(rgb(SECONDARY)),
                         )
                     }),
             )
             .when_some(credits, |d, artist| {
                 d.child(
-                    div()
-                        .w(px(width * 0.25))
-                        .child(single_line().text_color(rgb(SECONDARY)).child(artist)),
+                    div().w(px(width * 0.25)).child(
+                        self.artist_link("credit", profile_id, artist, cx)
+                            .text_color(rgb(SECONDARY)),
+                    ),
                 )
             })
             .when(queue && self.queue[index].queued, |d| {
@@ -3040,8 +3307,15 @@ impl Player {
         grid: Option<Rows>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(body) = self.artist_body(width, cx) {
+            return body;
+        }
         if self.visible.is_empty() {
-            let message = if !self.query.is_empty() {
+            let message = if self.searching() && self.search.task.is_some() {
+                "Searching…"
+            } else if let Some(error) = self.search.error.filter(|_| self.searching()) {
+                error
+            } else if !self.query.is_empty() {
                 "No matches"
             } else if self.tab == Tab::Queue {
                 "Nothing queued"
@@ -3081,16 +3355,28 @@ impl Player {
                         .text_color(rgb(TEXT))
                         .child(message),
                 )
-                .when(!self.query.is_empty(), |d| {
+                .when(self.searching() && self.search.error.is_some(), |d| {
                     d.child(
-                        button("reset-search")
-                            .w(px(114.))
-                            .bg(rgb(PANEL))
-                            .text_size(px(13.))
-                            .child("Clear search")
-                            .on_click(cx.listener(|p, _, _, cx| p.reset_filter(cx))),
+                        button("search-again")
+                            .w(px(90.))
+                            .px(px(12.))
+                            .child("Retry")
+                            .on_click(cx.listener(|p, _, _, cx| p.query_changed(cx))),
                     )
                 })
+                .when(
+                    !self.query.is_empty() && (!self.searching() || self.search.task.is_none()),
+                    |d| {
+                        d.child(
+                            button("reset-search")
+                                .w(px(114.))
+                                .bg(rgb(PANEL))
+                                .text_size(px(13.))
+                                .child("Clear search")
+                                .on_click(cx.listener(|p, _, _, cx| p.reset_filter(cx))),
+                        )
+                    },
+                )
                 .when(failed, |d| {
                     let login = self.sync_warning == Some(library::SIGN_IN);
                     d.child(
@@ -3362,7 +3648,7 @@ impl Render for Player {
         }
         let backdrop = if self.lyrics.is_some() && !mini {
             self.artwork
-                .backdrop(&self.playback.cover, self.prefs.finish, cx)
+                .backdrop(&self.playback.cover, self.playback.playing, cx)
         } else {
             None
         };
@@ -3399,6 +3685,7 @@ impl Render for Player {
                 self.settings.open() || self.saves.picker.is_some() || self.menu.is_some(),
                 |d| d.key_context("Modal"),
             )
+            .on_action(cx.listener(|p, _: &Statistics, w, cx| p.open_stats(w, cx)))
             .on_action(cx.listener(|p, _: &Settings, w, cx| {
                 p.menu = None;
                 p.toggle_settings(w, cx)
@@ -3441,6 +3728,9 @@ impl Render for Player {
                         p.switch(Tab::Songs, cx)
                     }))
                     .on_action(cx.listener(|p, _: &Find, w, cx| {
+                        if p.settings.open() || p.saves.picker.is_some() {
+                            return;
+                        }
                         p.reveal_library(w);
                         p.lyrics = None;
                         p.editing = true;
@@ -3522,14 +3812,8 @@ impl Render for Player {
                         }
                     }))
             })
-            .when_some(backdrop, |d, image| {
-                d.child(
-                    img(image)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
-                )
+            .when_some(backdrop, |d, view| {
+                d.child(div().absolute().inset_0().child(view))
             })
             .child(self.titlebar(mini, w, cx))
             .when(!mini, |d| {
@@ -3578,6 +3862,21 @@ mod tests {
         sidebar_width,
     };
     use gpui::{px, size};
+
+    #[test]
+    fn catalog_preserves_instant_rows_and_promotes_matches_without_duplicates() {
+        use super::{Arc, Search, Song};
+        let mut search = Search {
+            ids: ["a", "b", "c", "d", "e", "f"].map(String::from).to_vec(),
+            ..Default::default()
+        };
+        let hits = ["b", "new", "f"]
+            .into_iter()
+            .map(|id| (id.to_owned(), Song::default()))
+            .collect();
+        search.merge(Arc::new(hits));
+        assert_eq!(search.ids, ["a", "b", "c", "d", "new", "f", "e"]);
+    }
 
     #[test]
     fn tabs_and_menus_wrap_in_both_directions() {

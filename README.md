@@ -1,6 +1,6 @@
 # B-Side
 
-A native Spotify player for Apple silicon Macs running macOS 13 or later. Built with Rust and GPUI. Browse saved albums and playlists, search a cached library, manage the queue, and follow synced lyrics in a floating window or full screen.
+A native Spotify player for Apple silicon Macs running macOS 13 or later. Built with Rust and GPUI. Browse saved albums and playlists, search Spotify and your cached library, manage the queue, and follow synced lyrics in a floating window or full screen.
 
 ## Install
 
@@ -26,7 +26,19 @@ Existing paired installations can keep their saved setup. The app is ad hoc sign
 
 ## Using the player
 
-Click an album to see its tracks. Click its play button to stay in the library, or double-click the cover to play. Right-click a track for more actions. Press Command-F to search and Command-comma for settings, including cover styles and cache controls.
+Press **⌘I** or open **Settings → Stats** for library counts, daily listening time and your top songs and artists over 7 or 30 days. B-Side keeps daily song totals on this Mac for 30 days, starting when you listen here. Pause recording or clear history in Stats.
+
+Spotify’s last four weeks of top artists and songs appear when the account API allows access. Click an artist for their profile or a song to play it. These are Spotify rankings, independent of listening time. For cross-device listening time, select **Get my data** and download your streaming history from Spotify. Unzip it and select the audio history JSON files together with **Open history…**. Select non-overlapping files because totals include every record you select. The app keeps the results in memory until you remove them or quit.
+
+Click an album to see its tracks. Click its play button to stay in the library, or double-click the cover to play. Right-click a track for more actions. Press Command-comma for settings, including cover styles and cache controls.
+
+Start typing anywhere in the library, click the search box, or press **Command-F** or **Command-K**. Search shows instant matches from your library and sends your query to Spotify. Choose the current view beside **All music** to narrow results locally. Escape returns to your previous scroll position. Use the arrow keys and Return to play, or right-click to queue or save a result.
+
+- Try `songs like Numb Linkin Park` for recommendations based on the top track, or `90s alternative rock` for discovery.
+- Combine fields like `band:Portishead album:Dummy`, `artist:Linkin Park track:Numb` or `genre:jazz year:1950-1969`. Multiword values run to the next field.
+- Spotify ranks genres and moods. B-Side checks artist, album, track, release year, label, ISRC and explicit status against the returned metadata. Results cover Spotify’s ranked selection and may omit other matches. B-Side reuses recent searches for up to five minutes without writing queries to disk.
+
+Click an artist or band name in search, under an album, on a track, or in the player to open their profile. Releases are newest first. Filter by release type or click a release to see its tracks. Collaborators lists artists credited on the popular tracks and the track or album you opened. Click a name to visit their profile, then press Escape to go back. B-Side keeps up to eight recent profiles in memory for five minutes.
 
 Right-click the speaker or open **Settings → Audio** to check the Mac output, sample rate and channels. Change the output in Sound settings, then return to B-Side to refresh the reading. The output rate alone cannot confirm a lossless stream.
 
